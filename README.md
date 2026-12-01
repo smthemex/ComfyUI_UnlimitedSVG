@@ -20,7 +20,7 @@ git clone https://github.com/smthemex/ComfyUI-UnlimitedSVG.git
 ```
 
 # Example
-![](https://github.com/smthemex/ComfyUI-UnlimitedSVG/blob/main/example_workflows/example.png)
+![](https://github.com/smthemex/ComfyUI_UnlimitedSVG/blob/main/example_workflows/example.png)
 
 
 # Citation
