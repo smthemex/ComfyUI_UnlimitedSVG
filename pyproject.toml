@@ -1,0 +1,15 @@
+[project]
+name = "ui"
+description = "Unlimited SVG Works: Trace On — Projection of Visual Worlds into SVG-Anything."
+version = "1.0.0"
+license = {file = "LICENSE"}
+
+[project.urls]
+Repository = "https://github.com/Comfy-Org/ComfyUI"
+#  Used by Comfy Registry https://registry.comfy.org
+
+[tool.comfy]
+PublisherId = "smthemex"
+DisplayName = "ComfyUI"
+Icon = ""
+includes = []
