@@ -283,14 +283,37 @@ class UnlimitedSVG_Generate(io.ComfyNode):
                 io.Int.Input("no_repeat_ngram_size", default=35, min=0, max=200, step=1,
                              tooltip="Bans repeating an n-gram (upstream eval uses 35). This is "
                                      "what stops the model from looping on long traces; 0 disables."),
-                io.Combo.Input("sampling", options=["greedy", "sample"], default="greedy",
-                               tooltip="greedy = deterministic (upstream default, best for CAD / "
-                                       "charts / exact detail). sample uses temperature/top_k/top_p, "
-                                       "which suits photos and natural scenes."),
-                io.Float.Input("temperature", default=0.6, min=0.0, max=2.0, step=0.01,
+                io.Boolean.Input("auto_rescue", default=True,
+                                 tooltip="The maintainer's fix for the all-zero collapse: every N "
+                                         "tokens (and immediately when the zero density spikes) cut "
+                                         "the collapsed tail, drop repeated trajectories / "
+                                         "zero-area elements, re-prefill the cleaned prefix and "
+                                         "continue with a NEW seed at t=0.5. Costs one prefill per "
+                                         "rescue (~0.5-2 s); a rescue only happens when the text "
+                                         "actually needed repair. Turn off for a fully "
+                                         "deterministic greedy run."),
+                io.Int.Input("cleanup_every", default=512, min=0, max=8192, step=64,
+                             display_mode=io.NumberDisplay.number,
+                             tooltip="How often the rescue pass looks at the text (0 = only when "
+                                     "the zero-density detector fires). It is a no-op unless "
+                                     "something is corrupt, so smaller values are cheap."),
+                io.Combo.Input("sampling", options=["greedy", "sample"], default="sample",
+                               tooltip="sample (default, t=0.5) is what the model's authors "
+                                       "recommend for illustrations: greedy repeats the same "
+                                       "trajectory and can collapse into a zero-coordinate loop. "
+                                       "greedy is deterministic and slightly crisper for CAD / "
+                                       "charts / exact detail. A rescue switches the rest of the "
+                                       "run to sampling anyway - a new seed cannot move a greedy "
+                                       "trajectory."),
+                io.Float.Input("temperature", default=0.5, min=0.0, max=2.0, step=0.01,
                                display_mode=io.NumberDisplay.number,
-                               tooltip="Only used by 'sample'. 0-0.3 keeps geometry exact, "
-                                       "0.5-0.8 keeps photo traces from looping."),
+                               tooltip="Only used by 'sample'. 0.5 is the authors' "
+                                       "recommendation for illustrations; 0-0.3 keeps geometry "
+                                       "exact, 0.5-0.8 keeps traces from looping."),
+                io.Float.Input("rescue_temperature", default=0.5, min=0.05, max=1.5, step=0.01,
+                               display_mode=io.NumberDisplay.number,
+                               tooltip="Temperature used by the rest of the run once a rescue "
+                                       "fires. Only matters when 'sampling' is greedy."),
                 io.Float.Input("top_p", default=0.9, min=0.0, max=1.0, step=0.01,
                                display_mode=io.NumberDisplay.number),
                 io.Int.Input("top_k", default=50, min=0, max=1000, step=1,
@@ -326,7 +349,8 @@ class UnlimitedSVG_Generate(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, model, image, max_tokens, no_repeat_ngram_size, sampling, temperature,
+    def execute(cls, model, image, max_tokens, no_repeat_ngram_size, auto_rescue,
+                cleanup_every, sampling, temperature, rescue_temperature,
                 top_p, top_k, repetition_penalty, seed, preview_size, fast_decode,
                 spec_draft, mask=None) -> io.NodeOutput:
         wrapper: UnlimitedSVGModelWrapper = model
@@ -394,6 +418,10 @@ class UnlimitedSVG_Generate(io.ComfyNode):
                     stats=stats,
                     graph=fast_decode,
                     spec_draft=spec_draft,
+                    tokenizer=wrapper.tokenizer,
+                    cleanup_every=cleanup_every if auto_rescue else 0,
+                    auto_rescue=auto_rescue,
+                    rescue_temp=rescue_temperature,
                 )
                 t_gen = time.time() - t1
 
@@ -410,20 +438,26 @@ class UnlimitedSVG_Generate(io.ComfyNode):
             LOG.info(f"[UnlimitedSVG] image {idx + 1}/{batch}: {n_tok} tokens in {t_gen:.1f}s "
                      f"({n_tok / max(t_gen, 1e-6):.1f} tok/s), svg {status}, "
                      f"{len(svg or '')} chars, zero-peak {zero_peak}/32"
-                     + (f", guard bans {stats.get('guard_bans')}" if stats.get("guard_bans") else ""))
+                     + (f", guard bans {stats.get('guard_bans')}" if stats.get("guard_bans") else "")
+                     + (f", rescues {stats.get('rescues')}" if stats.get("rescues") else ""))
             if hit_cap:
                 LOG.warning(
                     f"[UnlimitedSVG] TRUNCATED: hit max_tokens={max_tokens} before </svg> - the "
                     f"drawing is cut off. Raise max_tokens (detailed/photographic inputs can "
                     f"need 12k-20k; upstream's own budget is 30000). Raw text: {dump}")
-            if degenerate:
+            rescues = int(stats.get("rescues") or 0)
+            if degenerate and not rescues:
                 first_ban = stats.get("first_ban")
                 at = f" at ~token {first_ban}" if first_ban is not None else ""
                 LOG.warning(
                     "[UnlimitedSVG] DEGENERATE OUTPUT: the model fell into a zero-coordinate "
                     f"repetition loop{at} - elements after it are corrupt (a known failure mode "
-                    "on complex illustrations, not truncation). Try sampling mode or a "
-                    f"different seed; raw text: {dump}")
+                    "on complex illustrations, not truncation). Turn on auto_rescue, or try "
+                    f"sampling mode / a different seed; raw text: {dump}")
+            elif rescues:
+                LOG.info(f"[UnlimitedSVG] the degenerate run was repaired {rescues}x - the "
+                         "collapsed tails and repeated trajectories were removed, so the drawing "
+                         "may still be missing whatever the loop ate")
             if status == "repaired":
                 LOG.warning("[UnlimitedSVG] output stopped before </svg>; closed the open "
                             "elements so the partial result is still a valid document")
