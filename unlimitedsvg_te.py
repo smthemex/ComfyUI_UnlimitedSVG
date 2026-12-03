@@ -18,6 +18,7 @@ of comfy's `init_kv_cache`.  Only the MoE router/expert dispatch and the vision 
 No ComfyUI source file is touched.
 """
 
+import collections
 import gc
 import logging
 import math
@@ -47,6 +48,17 @@ ZERO_STOP_AFTER = 20
 ZERO_WINDOW = 32
 
 from . import unlimitedsvg_vision as vision
+from .unlimitedsvg_cleanup import sanitize_svg_text
+
+
+def _build_ngram_follows(history, n):
+    """prefix tuple -> set of tokens that followed it (incremental, O(len(history)))."""
+    follows = {}
+    if not n or n < 2 or len(history) < n:
+        return follows
+    for i in range(len(history) - n + 1):
+        follows.setdefault(tuple(history[i:i + n - 1]), set()).add(history[i + n - 1])
+    return follows
 
 # --------------------------------------------------------------------------- #
 # constants taken from the upstream inference script
@@ -127,13 +139,24 @@ class Int8ExpertBank(nn.Module):
             torch.zeros(num_experts, out_features, 1, dtype=torch.float32, device=device),
             requires_grad=False)
 
+    def _park(self, device):
+        # plain nn.Parameters are invisible to comfy's partial loader, so an int8 checkpoint
+        # that did not fit would leave both banks on the CPU and fail with a device mismatch
+        if self.weight.device != device:
+            self.weight.data = self.weight.data.to(device)
+        if self.weight_scale.device != device:
+            self.weight_scale.data = self.weight_scale.data.to(device)
+
     def gather(self, idx: torch.Tensor) -> torch.Tensor:
         """Experts `idx` as one dequantized [k, out, in] tensor (one multiply for the whole k)."""
+        self._park(idx.device)
         w = self.weight.index_select(0, idx).to(self.compute_dtype)
         s = self.weight_scale.index_select(0, idx).to(self.compute_dtype)
         return w * s
 
-    def expert(self, i: int) -> torch.Tensor:
+    def expert(self, i: int, like: torch.Tensor = None) -> torch.Tensor:
+        if like is not None:
+            self._park(like.device)
         return self.weight[i].to(self.compute_dtype) * self.weight_scale[i].to(self.compute_dtype)
 
 
@@ -295,8 +318,9 @@ class DeepseekMoE(nn.Module):
                 if n == 0:
                     continue
                 chunk = sorted_tokens[start:start + n]
-                gate, up = F.linear(chunk, self.gate_up.expert(expert_idx)).chunk(2, dim=-1)
-                sorted_out[start:start + n] = F.linear(F.silu(gate) * up, self.down.expert(expert_idx))
+                gate, up = F.linear(chunk, self.gate_up.expert(expert_idx, like=chunk)).chunk(2, dim=-1)
+                sorted_out[start:start + n] = F.linear(F.silu(gate) * up,
+                                                        self.down.expert(expert_idx, like=chunk))
                 start += n
             resorted = torch.empty_like(sorted_out)
             resorted[order] = sorted_out
@@ -373,6 +397,15 @@ class UnlimitedSVGBody(cl.Llama2_):
         visible in the output (plain bf16 layernorm alone costs ~4% relative error here).
         """
         x = image.to(device=device, dtype=dtype)
+        # comfy's partial loader only moves `comfy.ops` modules; the tower's plain Parameters
+        # (pos_embed, rel_pos_h/w, class_embedding, CLIP's position_embedding) would stay on the
+        # CPU and blow up in `x + get_abs_pos_sam(...)` the moment the checkpoint does not fit
+        moved = (vision.park_unmanaged(self.sam_model, device)
+                 + vision.park_unmanaged(self.vision_model, device)
+                 + vision.park_unmanaged(self.projector, device))
+        if moved:
+            LOG.info(f"[UnlimitedSVG] parked {moved} non-comfy vision tensors on {device} "
+                     "(partial load leaves plain Parameters on the CPU)")
         use_autocast = device.type == "cuda" and dtype in (torch.bfloat16, torch.float16)
         with torch.autocast(device_type=device.type, dtype=dtype, enabled=use_autocast):
             sam = self.sam_model(x)                               # (1, 1024, 32, 32)
@@ -732,11 +765,66 @@ class UnlimitedSVGTE(cl.BaseLlama, cl.BaseGenerate, torch.nn.Module):
                  f"{len(generated)} tokens total)")
         return generated[:max_length]
 
+    def _rescue(self, generated, prompt_embeds, tokenizer, remaining, device, dtype,
+                max_prefix):
+        """Sanitise the text written so far and re-prefill it in one forward.
+
+        Returns `{ids, logits, cache, stats, prefix}` or None when the cleanup found nothing
+        to fix (the common case - then this costs one decode + one regex pass, no forward).
+        """
+        text = tokenizer.decode(generated)
+        cleaned, cs = sanitize_svg_text(text)
+        if not cs.changed or not cleaned.strip():
+            return None
+        if cs.kept == 0:
+            # nothing complete survived (the loop ate the very first element): continuing from
+            # an almost-empty prefix reproduces the same attractor, so start the drawing over
+            # from the prompt with the new seed - that is "try again", not "continue"
+            ids = []
+            cs.reason = (cs.reason + ", " if cs.reason else "") + "restarted from prompt"
+        else:
+            ids = tokenizer.encode(cleaned)
+        # a rescue must stay bounded: trim whole elements off the tail until the prefix fits
+        for _ in range(8):
+            if not ids or len(ids) <= max_prefix or not cleaned:
+                break
+            target = int(len(cleaned) * (max_prefix / max(len(ids), 1)))
+            cut = cleaned.rfind("/>", 0, target)
+            if cut < 0:
+                break
+            cleaned = cleaned[:cut + 2]
+            ids = tokenizer.encode(cleaned)
+            cs.reason = (cs.reason + ", " if cs.reason else "") + "trimmed for prefill"
+        if ids and len(ids) < 4:
+            return None
+        if ids:
+            emb = self.model.embed_tokens(torch.tensor([ids], device=device, dtype=torch.long),
+                                          out_dtype=dtype)
+            new_embeds = torch.cat([prompt_embeds.to(dtype), emb], dim=1)
+        else:
+            new_embeds = prompt_embeds.to(dtype)
+        # the re-prefill must build a PLAIN tuple cache: if the model is still in fixed_kv mode
+        # (set by the graph capture) init_kv_cache would hand back a FixedKV, which the eager
+        # decode loop then misreads
+        was_fixed = getattr(self.model, "fixed_kv", False)
+        self.model.fixed_kv = False
+        try:
+            cache = self.init_kv_cache(1, new_embeds.shape[1] + max(8, remaining),
+                                       device, dtype)
+            x, _, cache = self.model.forward(None, embeds=new_embeds.clone(),
+                                             attention_mask=None, past_key_values=cache)
+            logits = self.logits(x)[:, -1]
+        finally:
+            self.model.fixed_kv = was_fixed
+        return {"ids": ids, "logits": logits, "cache": cache,
+                "stats": cs, "prefix": new_embeds.shape[1], "restart": not ids}
+
     def generate(self, embeds, do_sample=False, max_length=8192, temperature=0.0, top_k=0,
                  top_p=1.0, min_p=0.0, repetition_penalty=1.0, no_repeat_ngram_size=0,
                  seed=0, stop_tokens=None, execution_dtype=None, prompt_ids=None,
                  presence_penalty=0.0, zero_guard_ids=None, stats=None, graph=False,
-                 spec_draft=0):
+                 spec_draft=0, tokenizer=None, cleanup_every=0, auto_rescue=False,
+                 rescue_temp=0.5, max_prefix=8192):
         """Greedy / sampled decode on comfy's KV cache.
 
         Mirrors `BaseGenerate.generate`, plus HF's `no_repeat_ngram_size` (the official
@@ -760,6 +848,15 @@ class UnlimitedSVGTE(cl.BaseLlama, cl.BaseGenerate, torch.nn.Module):
         Healthy output never has more than 5 zero-ish tokens in any 32-token window, while
         the loop shows 24-32, so: after 12 consecutive zero-ish tokens ban those ids for one
         step (the model resumes with a real coordinate); if 20 still come out, stop early.
+
+        `auto_rescue` (needs `tokenizer`) is the maintainer's remedy for that loop: every
+        `cleanup_every` tokens - and immediately when the zero density crosses 24/32 - the
+        text written so far is sanitised (`unlimitedsvg_cleanup.sanitize_svg_text`: cut the
+        collapsed tail of a path, drop repeated trajectories and zero-area elements), the
+        cleaned prefix is re-prefilled in ONE forward and decoding continues from it with a
+        fresh seed and sampling enabled.  This is what turns "the face is missing" into a
+        usable drawing: in a real dump the corrupt paths were giant filled blobs painted
+        over a face the model had already drawn correctly.
         """
         device = embeds.device
         if stop_tokens is None:
@@ -772,7 +869,18 @@ class UnlimitedSVGTE(cl.BaseLlama, cl.BaseGenerate, torch.nn.Module):
         if embeds.ndim == 2:
             embeds = embeds.unsqueeze(0)
 
+        # Pristine copy of the prompt embeddings: comfy's text stack writes into the tensor it
+        # is handed (the prefill below mutates `embeds` in place), and the rescue needs the
+        # original prompt to re-prefill from. Must be taken BEFORE any forward runs.
+        rescue_on = bool(auto_rescue) and tokenizer is not None
+        prompt_embeds = embeds.clone() if rescue_on else None
+
         max_cache_len = embeds.shape[1] + max_length
+        if spec_draft and auto_rescue:
+            # the draft/verify loop is greedy-only and keeps its own cache/index bookkeeping,
+            # so a mid-run re-prefill would desync it; rescue wins (it is the one that fixes
+            # output), the speculative path is an optional, measured-negative experiment
+            spec_draft = 0
         if spec_draft and not do_sample:
             # the n-gram draft/verify loop needs the plain tuple cache (it writes several
             # positions at `index` and rolls back by rewriting the index) and does not
@@ -801,14 +909,20 @@ class UnlimitedSVGTE(cl.BaseLlama, cl.BaseGenerate, torch.nn.Module):
                      f"(budget {max_cache_len}); it grows on demand past that")
         generator = torch.Generator(device=device).manual_seed(seed) if do_sample else None
 
+        # ---- rescue state (text-level repair of a degenerate run, see docstring) ----
+        rescue_count = 0
+        restarts = 0
+        carry_logits = None                  # logits produced by a rescue re-prefill
+        forced_rescue = None                 # degenerate tail hit: repair instead of stopping
+        next_cleanup = int(cleanup_every) if (rescue_on and cleanup_every) else None
+        zero_window = collections.deque(maxlen=ZERO_WINDOW) if zero_guard_ids else None
+
         history = list(prompt_ids) if prompt_ids is not None else []
         ngram_follows = {}
         ngram_n = max(2, int(no_repeat_ngram_size or 0))   # HF treats n<2 as "no-op except unigrams"
         seen_all = set(history) if no_repeat_ngram_size == 1 else None
-        if no_repeat_ngram_size and no_repeat_ngram_size >= 2 and len(history) >= ngram_n:
-            for i in range(len(history) - ngram_n + 1):
-                prefix = tuple(history[i:i + ngram_n - 1])
-                ngram_follows.setdefault(prefix, set()).add(history[i + ngram_n - 1])
+        if no_repeat_ngram_size and no_repeat_ngram_size >= 2:
+            ngram_follows = _build_ngram_follows(history, ngram_n)
 
         generated = []
         decode_tokens = torch.empty((embeds.shape[0], 1), dtype=torch.long, device=device)
@@ -822,12 +936,81 @@ class UnlimitedSVGTE(cl.BaseLlama, cl.BaseGenerate, torch.nn.Module):
             zero_guard_ids = set(int(t) for t in zero_guard_ids)
             zero_guard_tensor = torch.tensor(sorted(zero_guard_ids), device=device, dtype=torch.long)
         if stats is not None:
-            stats.update({"guard_bans": 0, "first_ban": None, "degenerate_stop": False})
+            stats.update({"guard_bans": 0, "first_ban": None, "degenerate_stop": False,
+                          "rescues": 0})
 
         try:
             pending_logits = gstate["prefill_logits"] if gstate is not None else None
             for step_idx in range(max_length):
-                if gstate is not None:
+                # ---- rescue: text-level repair of a degenerate run, then new seed --------
+                if rescue_on and generated:
+                    reason = None
+                    if forced_rescue is not None:
+                        reason, forced_rescue = forced_rescue, None
+                    elif next_cleanup is not None and len(generated) >= next_cleanup:
+                        reason = f"scheduled ({cleanup_every} tokens)"
+                    elif (zero_window is not None and len(zero_window) >= ZERO_WINDOW
+                          and sum(1 for t in zero_window if t in zero_guard_ids) >= 24):
+                        reason = "zero-density 24/32"
+                    if reason is not None:
+                        if next_cleanup is not None:
+                            next_cleanup = len(generated) + cleanup_every
+                        state = self._rescue(generated, prompt_embeds, tokenizer,
+                                             max_length - len(generated), device,
+                                             execution_dtype, max_prefix)
+                        if state is not None and state.get("restart"):
+                            # a pathological image can loop again right after a restart; each one
+                            # costs a prompt prefill, so cap them and then just keep drawing
+                            restarts += 1
+                            if restarts > 3:
+                                LOG.warning("[UnlimitedSVG] 3 restarts did not escape the loop; "
+                                            "carrying on without further rescues")
+                                rescue_on = False
+                                state = None
+                        if state is not None:
+                            if gstate is not None:
+                                # a rebuilt cache cannot be replayed by the captured graph
+                                _GRAPH_KEEPALIVE.append(gstate)
+                                self.model.fixed_kv = gstate["was_fixed"]
+                                gstate = None
+                                pending_logits = None
+                                # graph mode never refreshed `embeds`; the eager loop needs the
+                                # last token, not the 1060-token prompt, or the mask explodes
+                                embeds = self.model.embed_tokens(
+                                    torch.tensor([[generated[-1]]], device=device,
+                                                 dtype=torch.long), out_dtype=execution_dtype)
+                            generated = list(state["ids"])
+                            history = list(prompt_ids or []) + generated
+                            if seen_all is not None:
+                                seen_all = set(history)
+                            if no_repeat_ngram_size and no_repeat_ngram_size >= 2:
+                                ngram_follows = _build_ngram_follows(history, ngram_n)
+                            penalty_mask = None
+                            past_key_values = state["cache"]
+                            carry_logits = state["logits"]
+                            if not do_sample:
+                                do_sample = True
+                                temperature = rescue_temp
+                                LOG.info("[UnlimitedSVG] rescue switched this run to sampling "
+                                         f"(t={rescue_temp}) - greedy would repeat the loop")
+                            rescue_count += 1
+                            generator = torch.Generator(device=device).manual_seed(
+                                seed + 7919 * rescue_count)
+                            if zero_window is not None:
+                                zero_window.clear()
+                            if stats is not None:
+                                stats["rescues"] = rescue_count
+                            LOG.info(
+                                f"[UnlimitedSVG] rescue #{rescue_count} at {len(history)} ctx "
+                                f"({reason}): {state['stats'].summary()}; re-prefilled "
+                                f"{state['prefix']} tokens, continuing with seed "
+                                f"{seed + 7919 * rescue_count}")
+                            continue
+
+                if carry_logits is not None:
+                    logits = carry_logits
+                    carry_logits = None
+                elif gstate is not None:
                     if pending_logits is not None:
                         logits = pending_logits
                         pending_logits = None
@@ -879,6 +1062,8 @@ class UnlimitedSVGTE(cl.BaseLlama, cl.BaseGenerate, torch.nn.Module):
 
                 token_id = int(decode_tokens[0].item())
                 generated.append(token_id)
+                if zero_window is not None:
+                    zero_window.append(token_id)
                 history.append(token_id)
                 if seen_all is not None:
                     seen_all.add(token_id)
@@ -891,12 +1076,16 @@ class UnlimitedSVGTE(cl.BaseLlama, cl.BaseGenerate, torch.nn.Module):
                 if zero_guard_ids and len(generated) >= ZERO_STOP_AFTER:
                     tail = generated[-ZERO_STOP_AFTER:]
                     if all(t in zero_guard_ids for t in tail):
-                        LOG.warning("[UnlimitedSVG] degenerate zero-coordinate loop persisted "
-                                    f"past {ZERO_STOP_AFTER} consecutive tokens despite the "
-                                    "guard - stopping early")
                         if stats is not None:
                             stats["degenerate_stop"] = True
-                        break
+                        if rescue_on:
+                            # do not give up: repair the text and keep drawing
+                            forced_rescue = f"{ZERO_STOP_AFTER} consecutive zeros"
+                        else:
+                            LOG.warning("[UnlimitedSVG] degenerate zero-coordinate loop persisted "
+                                        f"past {ZERO_STOP_AFTER} consecutive tokens despite the "
+                                        "guard - stopping early")
+                            break
 
                 if token_id in stop_tokens:
                     break
