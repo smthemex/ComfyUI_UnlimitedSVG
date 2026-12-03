@@ -387,3 +387,46 @@ class LinearProjector(nn.Module):
 
     def forward(self, x):
         return self.layers(x)
+
+# --------------------------------------------------------------------------- #
+# device parking (partial load)
+# --------------------------------------------------------------------------- #
+def park_unmanaged(module, device) -> int:
+    """Move the tensors comfy does *not* manage onto `device`; return how many moved.
+
+    comfy's partial loader only relocates `comfy.ops` modules.  Everything else in this
+    tower is a plain `nn.Parameter` / `nn.Embedding` / hand-written LayerNorm affine pair
+    (`pos_embed`, `rel_pos_h/w`, `class_embedding`, CLIP's `position_embedding`, ...), so on
+    a machine where the checkpoint does not fit and comfy reports
+
+        loaded partially; ... MB loaded, ... MB offloaded
+
+    those tensors stay on the CPU and the first forward dies with
+
+        RuntimeError: Expected all tensors to be on the same device,
+        but found at least two devices, cuda:0 and cpu!
+
+    A full load hides the bug (`model.to(device)` moves everything), which is why it only
+    shows up once VRAM is tight - e.g. after switching checkpoints with other models still
+    resident.  The set is a few MB, so parking it is cheap; the comfy-managed weights are
+    skipped so comfy's own accounting is untouched.
+    """
+    if device is None:
+        return 0
+    managed = set()
+    for m in module.modules():
+        if type(m).__module__.split(".")[0] == "comfy":
+            for p in m.parameters(recurse=False):
+                managed.add(id(p))
+            for b in m.buffers(recurse=False):
+                managed.add(id(b))
+    moved = 0
+    for p in module.parameters():
+        if id(p) not in managed and p.device != device:
+            p.data = p.data.to(device)
+            moved += 1
+    for b in module.buffers():
+        if id(b) not in managed and isinstance(b, torch.Tensor) and b.device != device:
+            b.data = b.data.to(device)
+            moved += 1
+    return moved
