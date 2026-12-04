@@ -1,15 +1,16 @@
 [project]
-name = "ui"
+name = "UnlimitedSVG"
 description = "Unlimited SVG Works: Trace On — Projection of Visual Worlds into SVG-Anything."
 version = "1.0.0"
 license = {file = "LICENSE"}
+dependencies = [ "pillow-lunasvg", ]
 
 [project.urls]
-Repository = "https://github.com/Comfy-Org/ComfyUI"
+Repository = "https://github.com/smthemex/ComfyUI_UnlimitedSVG"
 #  Used by Comfy Registry https://registry.comfy.org
 
 [tool.comfy]
 PublisherId = "smthemex"
-DisplayName = "ComfyUI"
+DisplayName = "ComfyUI_UnlimitedSVG"
 Icon = ""
 includes = []
